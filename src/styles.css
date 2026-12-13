@@ -205,3 +205,6 @@ main { padding: 12px 12px calc(84px + var(--veilig-onder)); max-width: 640px; ma
 .setup { padding-top: 24px; }
 .setup h1 { font-size: 26px; margin: 0 0 6px; }
 .uitleg { font-size: 14px; color: var(--zacht); }
+.scanner .balk .knop { background: #fff; color: #14171c; border-color: #fff; }
+.scanner .balk .knop[aria-pressed='true'] { background: #ffd400; border-color: #ffd400; }
+.scanner .balk :focus-visible { outline-color: #ffd400; }

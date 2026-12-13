@@ -79,23 +79,50 @@ export function zoekKenteken(ruw: string): string | null {
   return k[0].compact;
 }
 
+/**
+ * Is dit een geloofwaardige VIN? Formaat (17 tekens, geen I/O/Q), letters én cijfers, en
+ * óf een kloppend controlecijfer óf een serienummer dat op cijfers eindigt (posities 14–17).
+ * Zonder die eis zou willekeurige tekst op een auto (merk, model, kenteken) als VIN tellen.
+ */
+function geloofwaardigeVin(v: string): boolean {
+  if (!VIN_REGEX.test(v)) return false;
+  if ((v.match(/[0-9]/g) ?? []).length < 3 || (v.match(/[A-Z]/g) ?? []).length < 2) return false;
+  return controlecijferKlopt(v) || /[0-9]{4}$/.test(v);
+}
+
 export function zoekVin(ruw: string): { vin: string; controlecijferOk: boolean } | null {
-  const tekst = (ruw || '').toUpperCase();
   const kandidaten: { vin: string; score: number }[] = [];
-  // Per regel spaties en ruis weghalen: een VIN wordt soms in blokjes afgedrukt.
-  const regels = [tekst, ...tekst.split(/\r?\n/)];
-  for (const regel of regels) {
-    for (const blok of [regel.replace(/[^A-Z0-9]/g, ''), ...(regel.match(/[A-Z0-9]{17,}/g) ?? [])]) {
-      const c = vinCorrigeer(blok);
-      for (let i = 0; i + 17 <= c.length; i++) {
-        const v = c.slice(i, i + 17);
-        if (!VIN_REGEX.test(v)) continue;
-        if (!/[0-9]/.test(v) || !/[A-Z]/.test(v)) continue;
-        let score = 10;
-        if (controlecijferKlopt(v)) score += 20;
-        if (c.length === 17) score += 10; // precies één VIN, geen restruis
-        if (/[0-9]{5}$/.test(v)) score += 5; // serienummer eindigt meestal op cijfers
-        kandidaten.push({ vin: v, score });
+  const voegToe = (ruweVin: string, score: number) => {
+    const v = vinCorrigeer(ruweVin);
+    if (!geloofwaardigeVin(v)) return;
+    if (controlecijferKlopt(v)) score += 20;
+    if (/[0-9]{5}$/.test(v)) score += 5;
+    kandidaten.push({ vin: v, score });
+  };
+  // Per regel: nooit tekst van verschillende regels aan elkaar plakken.
+  for (const regel of (ruw || '').toUpperCase().split(/\r?\n/)) {
+    const woorden = regel.split(/[^A-Z0-9]+/).filter(Boolean);
+    for (let i = 0; i < woorden.length; i++) {
+      const w = woorden[i];
+      // 1. Eén woord van precies 17 tekens: sterkste signaal.
+      if (w.length === 17) { voegToe(w, 20); continue; }
+      // 2. Eén langer woord: OCR plakt "VIN" of "NO" er soms aan vast.
+      if (w.length > 17) {
+        const zonderVoorvoegsel = w.replace(/^(VINNO|VINNR|VIN|NO|NR)/, '');
+        if (zonderVoorvoegsel.length === 17) { voegToe(zonderVoorvoegsel, 15); continue; }
+        // Anders alleen een stuk eruit als het controlecijfer klopt.
+        const c = vinCorrigeer(w);
+        for (let k = 0; k + 17 <= c.length; k++) {
+          const v = c.slice(k, k + 17);
+          if (controlecijferKlopt(v)) voegToe(v, 0);
+        }
+        continue;
+      }
+      // 3. Een VIN in blokjes (bijv. "LGXCE4 CB8N 0012345"): opeenvolgende woorden die samen precies 17 zijn.
+      let samen = w;
+      for (let j = i + 1; j < woorden.length && samen.length < 17; j++) {
+        samen += woorden[j];
+        if (samen.length === 17) voegToe(samen, 10);
       }
     }
   }
@@ -109,7 +136,7 @@ export function parseOcrTekst(tekst: string): OcrResultaat {
   const vin = zoekVin(tekst);
   // Haal de VIN weg voordat we een kenteken zoeken, anders zou een stukje VIN als kenteken kunnen tellen.
   let rest = tekst.toUpperCase();
-  if (vin) rest = rest.replace(/[A-Z0-9 ]{17,}/g, ' ');
+  if (vin) rest = rest.replace(/[A-Z0-9][A-Z0-9 ]{15,}[A-Z0-9]/g, (m) => (m.replace(/ /g, '').length >= 17 ? ' ' : m));
   return {
     kenteken: zoekKenteken(rest),
     vin: vin?.vin ?? null,

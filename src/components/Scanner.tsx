@@ -1,37 +1,36 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { vinUitBarcode } from '../lib/vin';
-import { Sluit } from './iconen';
+import { barcodeLezer, leesVinUitBestand, vinUitTeksten } from '../lib/barcode';
+import { Camera, Sluit } from './iconen';
 
 interface Props { onVin: (vin: string) => void; onSluit: () => void }
 
-declare global {
-  interface Window { BarcodeDetector?: any }
-}
-
 /**
- * Live barcodescanner voor de VIN (Code 39 / Code 128 / DataMatrix / QR).
- * Gebruikt de native BarcodeDetector als die er is (Android Chrome), anders ZXing (iOS).
+ * Live barcodescanner voor de VIN. Eigen scanlus (geen ZXing-videolus, die stopt stil bij een
+ * onverwachte fout): pakt steeds de band van het gele kader uit het videobeeld en om de paar
+ * frames het hele beeld. Plus autofocus, wat zoom en een zaklamp als het toestel dat kan, en
+ * een terugval: een foto van de barcode maken met de gewone camera.
  */
 export function Scanner({ onVin, onSluit }: Props) {
   const video = useRef<HTMLVideoElement>(null);
+  const fotoInput = useRef<HTMLInputElement>(null);
+  const track = useRef<MediaStreamTrack | null>(null);
   const [status, setStatus] = useState('Camera starten…');
   const [laatste, setLaatste] = useState('');
+  const [motor, setMotor] = useState('');
+  const [kanLamp, setKanLamp] = useState(false);
+  const [lamp, setLamp] = useState(false);
+  const [fotoBezig, setFotoBezig] = useState(false);
 
   useEffect(() => {
     let gestopt = false;
     let stream: MediaStream | null = null;
-    let zxingControls: { stop: () => void } | null = null;
-    let raf = 0;
+    let timer = 0;
 
-    const verwerk = (tekst: string) => {
-      const vin = vinUitBarcode(tekst);
-      if (vin) {
-        gestopt = true;
-        navigator.vibrate?.(80);
-        onVin(vin);
-      } else {
-        setLaatste(tekst.slice(0, 40));
-      }
+    const klaar = (vin: string) => {
+      if (gestopt) return;
+      gestopt = true;
+      navigator.vibrate?.(80);
+      onVin(vin);
     };
 
     (async () => {
@@ -40,51 +39,89 @@ export function Scanner({ onVin, onSluit }: Props) {
           video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         });
-        if (gestopt) return;
+        if (gestopt) { stream.getTracks().forEach((t) => t.stop()); return; }
+        const t = stream.getVideoTracks()[0];
+        track.current = t;
+        // Autofocus en wat zoom (kleine barcodes); alleen als het toestel het ondersteunt.
+        try {
+          const cap: any = t.getCapabilities?.() ?? {};
+          const advanced: any[] = [];
+          if (cap.focusMode?.includes?.('continuous')) advanced.push({ focusMode: 'continuous' });
+          if (cap.zoom?.max >= 1.5) advanced.push({ zoom: Math.min(2, cap.zoom.max) });
+          if (advanced.length) await t.applyConstraints({ advanced });
+          if (cap.torch) setKanLamp(true);
+        } catch { /* niet erg */ }
+
         const v = video.current!;
         v.srcObject = stream;
-        await v.play();
-        setStatus('Richt op de barcode van het chassisnummer (deurstijl of voorruit).');
+        v.setAttribute('playsinline', 'true');
+        await v.play().catch(() => {});
+        const lezer = await barcodeLezer();
+        if (gestopt) return;
+        setMotor(lezer.naam);
+        setStatus('Houd de barcode van het chassisnummer in het gele kader (deurstijl of voorruit).');
 
-        const formaten = ['code_39', 'code_128', 'data_matrix', 'qr_code'];
-        const ondersteund: string[] = window.BarcodeDetector ? await window.BarcodeDetector.getSupportedFormats?.() ?? [] : [];
-        if (window.BarcodeDetector && formaten.some((f) => ondersteund.includes(f))) {
-          const det = new window.BarcodeDetector({ formats: formaten.filter((f) => ondersteund.includes(f)) });
-          const lus = async () => {
-            if (gestopt) return;
-            try {
-              const codes = await det.detect(v);
-              for (const c of codes) { verwerk(c.rawValue); if (gestopt) return; }
-            } catch { /* volgende frame */ }
-            raf = window.setTimeout(lus, 150) as unknown as number;
-          };
-          lus();
-        } else {
-          const { BrowserMultiFormatReader } = await import('@zxing/browser');
-          const { DecodeHintType, BarcodeFormat } = await import('@zxing/library');
-          const hints = new Map();
-          hints.set(DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.CODE_39, BarcodeFormat.CODE_128, BarcodeFormat.DATA_MATRIX, BarcodeFormat.QR_CODE]);
-          hints.set(DecodeHintType.TRY_HARDER, true);
-          const lezer = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 150 });
-          zxingControls = await lezer.decodeFromVideoElement(v, (res) => {
-            if (res && !gestopt) verwerk(res.getText());
-          });
-        }
+        const werk = document.createElement('canvas');
+        const ctx = werk.getContext('2d', { willReadFrequently: true })!;
+        let n = 0;
+        const lus = async () => {
+          if (gestopt) return;
+          try {
+            const W = v.videoWidth, H = v.videoHeight;
+            if (W && H) {
+              n++;
+              // Meestal de middelste band (waar het kader staat), om de 3 frames het hele beeld.
+              const heel = n % 3 === 0;
+              const sy = heel ? 0 : Math.round(H * 0.25);
+              const sh = heel ? H : Math.round(H * 0.5);
+              werk.width = W;
+              werk.height = sh;
+              ctx.drawImage(v, 0, sy, W, sh, 0, 0, W, sh);
+              const teksten = await lezer.lees(werk);
+              const vin = vinUitTeksten(teksten);
+              if (vin) return klaar(vin);
+              if (teksten.length) setLaatste(teksten[0].slice(0, 40));
+            }
+          } catch { /* volgend frame */ }
+          if (!gestopt) timer = window.setTimeout(lus, 120);
+        };
+        lus();
       } catch (e) {
         const naam = (e as DOMException)?.name;
         setStatus(naam === 'NotAllowedError'
-          ? 'Geen toegang tot de camera. Sta cameratoegang toe in de instellingen van je browser.'
-          : 'De camera kon niet starten. Gebruik “Foto maken” of typ de VIN in.');
+          ? 'Geen toegang tot de camera. Sta cameratoegang toe (iPhone: Instellingen → Safari → Camera) of gebruik “Foto van barcode”.'
+          : 'De live camera start niet. Gebruik “Foto van barcode” hieronder.');
       }
     })();
 
     return () => {
       gestopt = true;
-      clearTimeout(raf);
-      zxingControls?.stop();
+      clearTimeout(timer);
       stream?.getTracks().forEach((t) => t.stop());
     };
   }, []);
+
+  const wisselLamp = async () => {
+    const t = track.current;
+    if (!t) return;
+    try {
+      await t.applyConstraints({ advanced: [{ torch: !lamp } as any] });
+      setLamp(!lamp);
+    } catch { setKanLamp(false); }
+  };
+
+  const opFoto = async (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const bestand = input.files?.[0];
+    input.value = '';
+    if (!bestand) return;
+    setFotoBezig(true);
+    setStatus('Barcode zoeken in de foto…');
+    const vin = await leesVinUitBestand(bestand, 3000).catch(() => null);
+    setFotoBezig(false);
+    if (vin) onVin(vin);
+    else setStatus('Geen VIN-barcode gevonden in de foto. Kom dichterbij, houd de barcode recht en zorg dat hij scherp is.');
+  };
 
   return (
     <div class="scanner" role="dialog" aria-modal="true" aria-label="VIN-barcode scannen">
@@ -92,9 +129,15 @@ export function Scanner({ onVin, onSluit }: Props) {
       <div class="kader" />
       <div class="balk">
         <div aria-live="polite">{status}</div>
-        {laatste && <div class="hint" style={{ color: '#ffd400' }}>Barcode gelezen, maar geen VIN: {laatste}</div>}
+        {laatste && <div class="hint" style={{ color: '#ffd400' }}>Barcode gelezen, maar dat is geen VIN: {laatste}</div>}
+        <div class="rij">
+          <button class="knop" disabled={fotoBezig} onClick={() => fotoInput.current?.click()}><Camera /> Foto van barcode</button>
+          {kanLamp && <button class="knop" aria-pressed={lamp} onClick={wisselLamp}>{lamp ? 'Lamp uit' : 'Lamp aan'}</button>}
+        </div>
         <button class="knop breed" onClick={onSluit}><Sluit /> Stoppen</button>
+        {motor && <div class="hint" style={{ color: '#aaa', textAlign: 'center' }}>Scanner: {motor}</div>}
       </div>
+      <input ref={fotoInput} type="file" accept="image/*" capture="environment" class="sr-only" tabIndex={-1} aria-hidden="true" onChange={opFoto} />
     </div>
   );
 }

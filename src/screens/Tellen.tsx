@@ -7,6 +7,7 @@ import { Barcode, Camera, Check } from '../components/iconen';
 import { toon } from '../components/Toast';
 import { verwerkFoto, type VerwerkteFoto } from '../lib/foto';
 import { leesTekst, startOcr } from '../lib/ocr';
+import { leesVinUitBeeld, leesVinUitBestand } from '../lib/barcode';
 import { formatKenteken, isGeldigKenteken, kentekenCompact } from '../lib/kenteken';
 import { vinSchoon } from '../lib/vin';
 import { zoekDubbel } from '../lib/merge';
@@ -16,7 +17,7 @@ import { deel, download, isIOS, kanBestandDelen } from '../lib/share';
 
 interface Props { inst: Instellingen; tellingen: Telling[]; onOpgeslagen: (t: Telling) => void }
 
-type OcrStatus = 'leeg' | 'verwerken' | 'lezen' | 'gelezen' | 'niets' | 'fout';
+type OcrStatus = 'leeg' | 'verwerken' | 'lezen' | 'barcode' | 'gelezen' | 'niets' | 'fout';
 
 const tijdTekst = (ms: number) => new Date(ms).toLocaleString('nl-NL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
@@ -28,6 +29,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
   const [vin, setVin] = useState('');
   const [opmerking, setOpmerking] = useState('');
   const [scannen, setScannen] = useState(false);
+  const [vinBron, setVinBron] = useState<'' | 'barcode'>('');
   const [bezig, setBezig] = useState(false);
   const [fout, setFout] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
@@ -64,9 +66,18 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
       const r = await leesTekst(f.canvas);
       console.debug('[OCR]', JSON.stringify(r.ruw));
       if (versie !== fotoVersie.current) return;
+      // Geen kenteken in beeld? Dan is het waarschijnlijk een VIN-sticker: zoek ook een barcode.
+      // Een barcode is betrouwbaarder dan tekstherkenning, dus die gaat voor.
+      if (!r.kenteken) {
+        setOcr('barcode');
+        const barcodeVin = (await leesVinUitBeeld(f.canvas).catch(() => null)) ?? (await leesVinUitBestand(bestand).catch(() => null));
+        if (barcodeVin) { r.vin = barcodeVin; setVinBron('barcode'); }
+      }
+      if (versie !== fotoVersie.current) return;
       let gevonden = false;
       if (r.kenteken && !aangeraakt.current.kenteken) { setKenteken(formatKenteken(r.kenteken)); gevonden = true; }
       if (r.vin && !aangeraakt.current.vin) { setVin(r.vin); gevonden = true; }
+      if (r.vin && !gevonden) setVinBron('');
       setOcr(gevonden || r.kenteken || r.vin ? 'gelezen' : 'niets');
     } catch (err) {
       console.error(err);
@@ -80,6 +91,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     setFoto(null);
     setVoorbeeld('');
     setOcr('leeg');
+    setVinBron('');
     setKenteken('');
     setVin('');
     setOpmerking('');
@@ -149,7 +161,8 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
           <div>
             {ocr === 'verwerken' && <>Foto verwerken…</>}
             {ocr === 'lezen' && <><span class="spinner" aria-hidden="true" /> Tekst lezen…</>}
-            {ocr === 'gelezen' && <><strong>Gelezen: controleer even</strong><div class="hint">Klopt het niet? Pas het hieronder aan.</div></>}
+            {ocr === 'barcode' && <><span class="spinner" aria-hidden="true" /> Barcode zoeken…</>}
+            {ocr === 'gelezen' && <><strong>Gelezen: controleer even</strong><div class="hint">{vinBron === 'barcode' ? 'VIN uit de barcode gelezen. ' : ''}Klopt het niet? Pas het hieronder aan.</div></>}
             {ocr === 'niets' && <><strong>Geen kenteken of VIN herkend</strong><div class="hint">Typ het zelf in, of scan de VIN-barcode.</div></>}
             {ocr === 'fout' && <span class="hint fout">De foto kon niet worden verwerkt. Probeer het opnieuw.</span>}
           </div>
