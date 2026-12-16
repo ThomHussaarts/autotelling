@@ -36,6 +36,19 @@ function pasOpPatroon(s: string, pat: string): [string, number] | null {
 
 const SIDECODE_LIJST = Object.keys(SIDECODES).map(Number);
 
+const isAlnum = (c: string | undefined) => !!c && /[A-Z0-9]/.test(c);
+
+/**
+ * Staat de vondst [start, eind) los, als eigen woord? Een stuk uit een langer woord
+ * ("WARNINGAIRBAG12V4500KG", "2026-12-13") is geen kenteken. "NL" ervoor mag wel
+ * (de blauwe strook wordt soms meegelezen). Geen lookbehind: iOS 16.0–16.3 kent die niet.
+ */
+function losWoord(tekst: string, start: number, eind: number): boolean {
+  if (isAlnum(tekst[eind])) return false;
+  if (!isAlnum(tekst[start - 1])) return true;
+  return tekst.slice(start - 2, start) === 'NL' && !isAlnum(tekst[start - 3]);
+}
+
 /** Kentekenkandidaten uit groepen gescheiden door streepjes (sterk signaal). */
 function kandidatenMetStreepjes(tekst: string): Kandidaat[] {
   const uit: Kandidaat[] = [];
@@ -44,7 +57,7 @@ function kandidatenMetStreepjes(tekst: string): Kandidaat[] {
   while ((m = re.exec(tekst))) {
     const groepen = [m[1], m[2], m[3]];
     const s = groepen.join('');
-    if (s.length !== 6) { re.lastIndex = m.index + 1; continue; }
+    if (s.length !== 6 || !losWoord(tekst, m.index, m.index + m[0].length)) { re.lastIndex = m.index + 1; continue; }
     for (const sc of SIDECODE_LIJST) {
       const lens = groepLengtes(sc);
       if (lens.some((l, i) => l !== groepen[i].length)) continue;
@@ -59,7 +72,8 @@ function kandidatenMetStreepjes(tekst: string): Kandidaat[] {
 /** Kandidaten uit losse reeksen van 6 tekens zonder streepjes (zwakker signaal, geen correcties). */
 function kandidatenZonderStreepjes(tekst: string): Kandidaat[] {
   const uit: Kandidaat[] = [];
-  const runs = tekst.match(/[A-Z0-9]{6,8}/g) ?? [];
+  // Hele woorden, geen stukken uit langere woorden.
+  const runs = tekst.match(/[A-Z0-9]+/g) ?? [];
   for (let run of runs) {
     if (run.length > 6 && run.startsWith('NL')) run = run.slice(2);
     if (run.length !== 6) continue;
@@ -90,11 +104,32 @@ function geloofwaardigeVin(v: string): boolean {
   return controlecijferKlopt(v) || /[0-9]{4}$/.test(v);
 }
 
+/** Tekens die OCR vaak met elkaar verwart. */
+const VERWARRING: Record<string, string> = { '8': 'B', B: '8', '5': 'S', S: '5', '2': 'Z', Z: '2', '6': 'G', G: '6', '0': 'D', D: '0', '4': 'A', A: '4', '7': 'T', T: '7' };
+
+/**
+ * Herstelt één verkeerd gelezen teken met behulp van het controlecijfer. Alleen voor VIN's
+ * waarbij het controlecijfer verplicht is (China, o.a. BYD: begint met L; Noord-Amerika: 1–5),
+ * en alleen als precies één verwisseling klopt. Anders null.
+ */
+export function herstelMetControlecijfer(vin: string): string | null {
+  if (!/^[L1-5]/.test(vin) || controlecijferKlopt(vin)) return null;
+  const goed: string[] = [];
+  for (let i = 0; i < 17; i++) {
+    const alt = VERWARRING[vin[i]];
+    if (!alt) continue;
+    const v = vin.slice(0, i) + alt + vin.slice(i + 1);
+    if (VIN_REGEX.test(v) && controlecijferKlopt(v)) goed.push(v);
+  }
+  return goed.length === 1 ? goed[0] : null;
+}
+
 export function zoekVin(ruw: string): { vin: string; controlecijferOk: boolean } | null {
   const kandidaten: { vin: string; score: number }[] = [];
   const voegToe = (ruweVin: string, score: number) => {
-    const v = vinCorrigeer(ruweVin);
+    let v = vinCorrigeer(ruweVin);
     if (!geloofwaardigeVin(v)) return;
+    v = herstelMetControlecijfer(v) ?? v;
     if (controlecijferKlopt(v)) score += 20;
     if (/[0-9]{5}$/.test(v)) score += 5;
     kandidaten.push({ vin: v, score });

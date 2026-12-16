@@ -6,8 +6,9 @@ import { Scanner } from '../components/Scanner';
 import { Barcode, Camera, Check } from '../components/iconen';
 import { toon } from '../components/Toast';
 import { verwerkFoto, type VerwerkteFoto } from '../lib/foto';
-import { leesTekst, startOcr } from '../lib/ocr';
-import { leesVinUitBeeld, leesVinUitBestand } from '../lib/barcode';
+import { Dialoog } from '../components/Dialoog';
+import { leesTekst, leesGebied, startOcr, type LeesResultaat } from '../lib/ocr';
+import { leesVinUitBeeld } from '../lib/barcode';
 import { formatKenteken, isGeldigKenteken, kentekenCompact } from '../lib/kenteken';
 import { vinSchoon } from '../lib/vin';
 import { zoekDubbel } from '../lib/merge';
@@ -30,6 +31,12 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
   const [opmerking, setOpmerking] = useState('');
   const [scannen, setScannen] = useState(false);
   const [vinBron, setVinBron] = useState<'' | 'barcode'>('');
+  const [ruw, setRuw] = useState('');
+  const [ocrFout, setOcrFout] = useState('');
+  const [aanwijzen, setAanwijzen] = useState(false);
+  const [gebiedBezig, setGebiedBezig] = useState(false);
+  const [gebiedMelding, setGebiedMelding] = useState('');
+  const [grootUrl, setGrootUrl] = useState('');
   const [bezig, setBezig] = useState(false);
   const [fout, setFout] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
@@ -49,6 +56,14 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
   const dubbel = useMemo(() => (k || v ? zoekDubbel(tellingen, k, v) : undefined), [tellingen, k, v]);
   const hierGeteld = tellingen.filter((t) => t.vestiging === inst.vestiging && t.bron !== 'import').length;
 
+  /** Vult gevonden waarden in. `forceer`: ook als de gebruiker het veld al had aangepast (bij aanwijzen). */
+  const vulIn = (r: { kenteken: string | null; vin: string | null }, forceer = false) => {
+    let gevonden = false;
+    if (r.kenteken && (forceer || !aangeraakt.current.kenteken)) { setKenteken(formatKenteken(r.kenteken)); gevonden = true; }
+    if (r.vin && (forceer || !aangeraakt.current.vin)) { setVin(r.vin); gevonden = true; }
+    return gevonden || !!r.kenteken || !!r.vin;
+  };
+
   const opFoto = async (e: Event) => {
     const input = e.target as HTMLInputElement;
     const bestand = input.files?.[0];
@@ -56,33 +71,66 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     if (!bestand) return;
     const versie = ++fotoVersie.current;
     setFout('');
+    setRuw('');
+    setOcrFout('');
     setOcr('verwerken');
+    let f: VerwerkteFoto;
     try {
-      const f = await verwerkFoto(bestand);
-      if (versie !== fotoVersie.current) return;
-      setFoto(f);
-      setVoorbeeld(URL.createObjectURL(f.thumb));
-      setOcr('lezen');
-      const r = await leesTekst(f.canvas);
-      console.debug('[OCR]', JSON.stringify(r.ruw));
-      if (versie !== fotoVersie.current) return;
-      // Geen kenteken in beeld? Dan is het waarschijnlijk een VIN-sticker: zoek ook een barcode.
-      // Een barcode is betrouwbaarder dan tekstherkenning, dus die gaat voor.
-      if (!r.kenteken) {
-        setOcr('barcode');
-        const barcodeVin = (await leesVinUitBeeld(f.canvas).catch(() => null)) ?? (await leesVinUitBestand(bestand).catch(() => null));
-        if (barcodeVin) { r.vin = barcodeVin; setVinBron('barcode'); }
-      }
-      if (versie !== fotoVersie.current) return;
-      let gevonden = false;
-      if (r.kenteken && !aangeraakt.current.kenteken) { setKenteken(formatKenteken(r.kenteken)); gevonden = true; }
-      if (r.vin && !aangeraakt.current.vin) { setVin(r.vin); gevonden = true; }
-      if (r.vin && !gevonden) setVinBron('');
-      setOcr(gevonden || r.kenteken || r.vin ? 'gelezen' : 'niets');
+      f = await verwerkFoto(bestand);
     } catch (err) {
       console.error(err);
-      if (versie !== fotoVersie.current) return;
-      setOcr((o) => (o === 'verwerken' ? 'fout' : 'niets'));
+      if (versie === fotoVersie.current) setOcr('fout');
+      return;
+    }
+    if (versie !== fotoVersie.current) return;
+    setFoto(f);
+    setVoorbeeld(URL.createObjectURL(f.thumb));
+    setOcr('lezen');
+    let r: LeesResultaat = { kenteken: null, vin: null, vinControlecijferOk: null, ruw: '' };
+    try {
+      r = await leesTekst(f.groot);
+      console.debug('[OCR]', JSON.stringify(r.ruw));
+      setRuw(r.ruw);
+    } catch (err) {
+      // Tekstherkenning zelf werkt niet (bijv. niet geladen op dit toestel): laat dat zien
+      // in plaats van "niets herkend", en ga door met de barcode.
+      console.error(err);
+      setOcrFout(err instanceof Error ? err.message : String(err));
+    }
+    if (versie !== fotoVersie.current) return;
+    // Geen kenteken in beeld? Dan is het waarschijnlijk een VIN-sticker: zoek ook een barcode.
+    // Een barcode is betrouwbaarder dan tekstherkenning, dus die gaat voor.
+    if (!r.kenteken) {
+      setOcr('barcode');
+      const barcodeVin = await leesVinUitBeeld(f.groot).catch(() => null);
+      if (barcodeVin) { r.vin = barcodeVin; setVinBron('barcode'); }
+    }
+    if (versie !== fotoVersie.current) return;
+    setOcr(vulIn(r) ? 'gelezen' : 'niets');
+  };
+
+  const opAanwijzen = async (e: MouseEvent) => {
+    if (!foto || gebiedBezig) return;
+    const img = e.currentTarget as HTMLImageElement;
+    const rect = img.getBoundingClientRect();
+    const rx = (e.clientX - rect.left) / rect.width, ry = (e.clientY - rect.top) / rect.height;
+    setGebiedBezig(true);
+    setGebiedMelding('');
+    try {
+      const r = await leesGebied(foto.groot, rx, ry);
+      setRuw(r.ruw);
+      if (vulIn(r, true)) {
+        if (r.kenteken) aangeraakt.current.kenteken = true;
+        if (r.vin) { aangeraakt.current.vin = true; setVinBron(''); }
+        setOcr('gelezen');
+        setAanwijzen(false);
+      } else {
+        setGebiedMelding('Op die plek niets herkend. Tik precies op de tekst, of maak de foto van dichterbij.');
+      }
+    } catch (err) {
+      setGebiedMelding(`Tekstherkenning werkt niet: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setGebiedBezig(false);
     }
   };
 
@@ -92,6 +140,8 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     setVoorbeeld('');
     setOcr('leeg');
     setVinBron('');
+    setRuw('');
+    setOcrFout('');
     setKenteken('');
     setVin('');
     setOpmerking('');
@@ -156,17 +206,53 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
       </button>
 
       {ocr !== 'leeg' && (
-        <div class="kaart fotovoorbeeld" aria-live="polite">
-          {voorbeeld ? <img src={voorbeeld} alt="Gemaakte foto" /> : <span class="spinner" aria-hidden="true" />}
-          <div>
-            {ocr === 'verwerken' && <>Foto verwerken…</>}
-            {ocr === 'lezen' && <><span class="spinner" aria-hidden="true" /> Tekst lezen…</>}
-            {ocr === 'barcode' && <><span class="spinner" aria-hidden="true" /> Barcode zoeken…</>}
-            {ocr === 'gelezen' && <><strong>Gelezen: controleer even</strong><div class="hint">{vinBron === 'barcode' ? 'VIN uit de barcode gelezen. ' : ''}Klopt het niet? Pas het hieronder aan.</div></>}
-            {ocr === 'niets' && <><strong>Geen kenteken of VIN herkend</strong><div class="hint">Typ het zelf in, of scan de VIN-barcode.</div></>}
-            {ocr === 'fout' && <span class="hint fout">De foto kon niet worden verwerkt. Probeer het opnieuw.</span>}
+        <div class="kaart" aria-live="polite">
+          <div class="fotovoorbeeld">
+            {voorbeeld ? <img src={voorbeeld} alt="Gemaakte foto" /> : <span class="spinner" aria-hidden="true" />}
+            <div>
+              {ocr === 'verwerken' && <>Foto verwerken…</>}
+              {ocr === 'lezen' && <><span class="spinner" aria-hidden="true" /> Tekst lezen…</>}
+              {ocr === 'barcode' && <><span class="spinner" aria-hidden="true" /> Barcode zoeken…</>}
+              {ocr === 'gelezen' && <><strong>Gelezen: controleer even</strong><div class="hint">{vinBron === 'barcode' ? 'VIN uit de barcode gelezen. ' : ''}Klopt het niet? Pas het hieronder aan.</div></>}
+              {ocr === 'niets' && <><strong>Geen kenteken of VIN herkend</strong><div class="hint">Tik hieronder op “Aanwijzen in foto”, typ het zelf in, of scan de VIN-barcode.</div></>}
+              {ocr === 'fout' && <span class="hint fout">De foto kon niet worden verwerkt. Probeer het opnieuw.</span>}
+            </div>
           </div>
+          {ocrFout && (
+            <div class="melding rood" role="alert" style={{ marginTop: '10px', marginBottom: 0 }}>
+              <strong>Tekstherkenning werkt niet op dit toestel</strong>
+              Typ het kenteken of de VIN zelf in, of scan de barcode. Technische melding: {ocrFout}
+            </div>
+          )}
+          {foto && (ocr === 'gelezen' || ocr === 'niets') && (
+            <button type="button" class="knop breed" style={{ marginTop: '10px' }} onClick={() => { setGebiedMelding(''); setGrootUrl(URL.createObjectURL(foto.blob)); setAanwijzen(true); }}>
+              Aanwijzen in foto
+            </button>
+          )}
+          {ruw && (
+            <details style={{ marginTop: '8px' }}>
+              <summary class="hint">Wat las de app?</summary>
+              <pre class="hint" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: '6px 0 0' }}>{ruw}</pre>
+            </details>
+          )}
         </div>
+      )}
+
+      {aanwijzen && foto && (
+        <Dialoog titel="Tik op het kenteken of de VIN" onSluit={() => { setAanwijzen(false); if (grootUrl) URL.revokeObjectURL(grootUrl); }}>
+          <p class="hint" style={{ marginTop: 0 }}>Tik midden op de tekst. De app leest dan alleen die plek, extra scherp.</p>
+          <img
+            src={grootUrl}
+            alt="Foto: tik op het kenteken of het chassisnummer"
+            style={{ width: '100%', borderRadius: '10px', cursor: 'crosshair', opacity: gebiedBezig ? 0.5 : 1 }}
+            onClick={opAanwijzen}
+          />
+          <div aria-live="polite" style={{ minHeight: '24px', margin: '8px 0' }}>
+            {gebiedBezig && <><span class="spinner" aria-hidden="true" /> Lezen…</>}
+            {!gebiedBezig && gebiedMelding && <span class="hint waarschuwing">{gebiedMelding}</span>}
+          </div>
+          <button class="knop breed" onClick={() => setAanwijzen(false)}>Sluiten</button>
+        </Dialoog>
       )}
 
       <form class="kaart" onSubmit={opslaan} noValidate>

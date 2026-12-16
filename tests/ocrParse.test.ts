@@ -22,8 +22,10 @@ describe('OCR-parsing', () => {
   });
   it('VIN met O/I-fouten en spaties', () => {
     expect(zoekVin('VIN: 1M8GDM9AXKP O42788')?.vin).toBe('1M8GDM9AXKP042788');
-    // Controlecijfer klopt niet (2 gelezen als Z): wel gevonden, met waarschuwing.
-    expect(zoekVin('1HGCM8Z633AOO4352')).toEqual({ vin: '1HGCM8Z633A004352', controlecijferOk: false });
+    // 2 gelezen als Z: hersteld met het controlecijfer (Amerikaanse VIN, controlecijfer verplicht).
+    expect(zoekVin('1HGCM8Z633AOO4352')).toEqual({ vin: '1HGCM82633A004352', controlecijferOk: true });
+    // Europese VIN zonder verplicht controlecijfer: wel gevonden, niet aangepast, met waarschuwing.
+    expect(zoekVin('WVWZZZ1KZBW123456')).toEqual({ vin: 'WVWZZZ1KZBW123456', controlecijferOk: false });
   });
   it('VIN in een regel met andere tekst', () => {
     const r = zoekVin('MADE IN CHINA\nLGXCE4CB8N0012345\nBYD AUTO');

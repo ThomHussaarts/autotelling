@@ -42,15 +42,25 @@ function naarBlob(c: HTMLCanvasElement, kwaliteit: number): Promise<Blob> {
   return new Promise((ok, fout) => c.toBlob((b) => (b ? ok(b) : fout(new Error('Foto kon niet worden opgeslagen'))), 'image/jpeg', kwaliteit));
 }
 
-export interface VerwerkteFoto { blob: Blob; thumb: Blob; canvas: HTMLCanvasElement }
+export interface VerwerkteFoto {
+  blob: Blob;
+  thumb: Blob;
+  /** De opgeslagen foto (max. 1600 px). */
+  canvas: HTMLCanvasElement;
+  /** Scherpere versie (max. 2800 px), alleen voor herkenning; wordt niet opgeslagen. */
+  groot: HTMLCanvasElement;
+}
+
+const MAX_HERKENNING = 2800;
 
 export async function verwerkFoto(bestand: Blob): Promise<VerwerkteFoto> {
   const bron = await decodeer(bestand);
-  const canvas = naarCanvas(bron, MAX);
-  const thumbCanvas = naarCanvas(canvas, THUMB);
+  const groot = naarCanvas(bron, MAX_HERKENNING);
   if ('close' in bron) bron.close();
+  const canvas = naarCanvas(groot, MAX);
+  const thumbCanvas = naarCanvas(canvas, THUMB);
   const [blob, thumb] = await Promise.all([naarBlob(canvas, 0.8), naarBlob(thumbCanvas, 0.7)]);
-  return { blob, thumb, canvas };
+  return { blob, thumb, canvas, groot };
 }
 
 /** Alleen een thumbnail maken (bij importeren van foto's van een ander toestel). */
