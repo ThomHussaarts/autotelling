@@ -31,7 +31,8 @@ export function isGeel(r: number, g: number, b: number): boolean {
   else h = (r - g) / d + 4;
   h *= 60;
   if (h < 0) h += 360;
-  return h >= 33 && h <= 68;
+  // Vanaf 28°: in warm licht is een plaat oranje (±32°). Rood (±0–15°) valt erbuiten.
+  return h >= 28 && h <= 68;
 }
 
 /** Alle plaatachtige gele vlakken, grootste eerst (maximaal `max`). */

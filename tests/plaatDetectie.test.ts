@@ -45,7 +45,9 @@ describe('robuustere plaatdetectie', () => {
     expect(isGeel(255, 235, 120)).toBe(true); // fel licht
     expect(isGeel(240, 240, 235)).toBe(false); // wit
     expect(isGeel(120, 120, 120)).toBe(false); // grijs
-    expect(isGeel(230, 110, 20)).toBe(false);  // oranje
+    expect(isGeel(234, 137, 7)).toBe(true);   // oranje plaat in warm licht (echte foto)
+    expect(isGeel(230, 110, 20)).toBe(false);  // echt oranje
+    expect(isGeel(200, 30, 40)).toBe(false);   // rode auto
   });
   it('vindt een scheve plaat en meet de hoek', () => {
     const hoek = 0.15; // ±8,6°

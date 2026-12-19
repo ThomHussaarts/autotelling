@@ -8,7 +8,7 @@ import { toon } from '../components/Toast';
 import { verwerkFoto, type VerwerkteFoto } from '../lib/foto';
 import { Dialoog } from '../components/Dialoog';
 import { leesTekst, leesGebied, startOcr, type LeesResultaat } from '../lib/ocr';
-import { leesVinUitBeeld } from '../lib/barcode';
+import { leesVinUitBeeld, leesVinUitBestand } from '../lib/barcode';
 import { formatKenteken, isGeldigKenteken, kentekenCompact } from '../lib/kenteken';
 import { vinSchoon } from '../lib/vin';
 import { zoekDubbel } from '../lib/merge';
@@ -33,6 +33,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
   const [vinBron, setVinBron] = useState<'' | 'barcode'>('');
   const [ruw, setRuw] = useState('');
   const [ocrFout, setOcrFout] = useState('');
+  const [formulier, setFormulier] = useState(false);
   const [aanwijzen, setAanwijzen] = useState(false);
   const [gebiedBezig, setGebiedBezig] = useState(false);
   const [gebiedMelding, setGebiedMelding] = useState('');
@@ -73,6 +74,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     setFout('');
     setRuw('');
     setOcrFout('');
+    setFormulier(false);
     setOcr('verwerken');
     let f: VerwerkteFoto;
     try {
@@ -91,6 +93,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
       r = await leesTekst(f.groot);
       console.debug('[OCR]', JSON.stringify(r.ruw));
       setRuw(r.ruw);
+      setFormulier(!!r.formulier);
     } catch (err) {
       // Tekstherkenning zelf werkt niet (bijv. niet geladen op dit toestel): laat dat zien
       // in plaats van "niets herkend", en ga door met de barcode.
@@ -100,10 +103,13 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     if (versie !== fotoVersie.current) return;
     // Geen kenteken in beeld? Dan is het waarschijnlijk een VIN-sticker: zoek ook een barcode.
     // Een barcode is betrouwbaarder dan tekstherkenning, dus die gaat voor.
-    if (!r.kenteken) {
+    if (!r.kenteken && !r.formulier) {
       setOcr('barcode');
-      const barcodeVin = await leesVinUitBeeld(f.groot).catch(() => null);
-      if (barcodeVin) { r.vin = barcodeVin; setVinBron('barcode'); }
+      let barcodeVin = await leesVinUitBeeld(f.groot).catch(() => null);
+      // QR-code naast de VIN achter de voorruit is klein: als de tekst niet zeker is, de originele
+      // foto op volle resolutie proberen.
+      if (!barcodeVin && !r.vinControlecijferOk) barcodeVin = await leesVinUitBestand(bestand, 4032).catch(() => null);
+      if (barcodeVin) { r.vin = barcodeVin; r.vinControlecijferOk = true; setVinBron('barcode'); }
     }
     if (versie !== fotoVersie.current) return;
     setOcr(vulIn(r) ? 'gelezen' : 'niets');
@@ -142,6 +148,7 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     setVinBron('');
     setRuw('');
     setOcrFout('');
+    setFormulier(false);
     setKenteken('');
     setVin('');
     setOpmerking('');
@@ -214,7 +221,8 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
               {ocr === 'lezen' && <><span class="spinner" aria-hidden="true" /> Tekst lezen…</>}
               {ocr === 'barcode' && <><span class="spinner" aria-hidden="true" /> Barcode zoeken…</>}
               {ocr === 'gelezen' && <><strong>Gelezen: controleer even</strong><div class="hint">{vinBron === 'barcode' ? 'VIN uit de barcode gelezen. ' : ''}Klopt het niet? Pas het hieronder aan.</div></>}
-              {ocr === 'niets' && <><strong>Geen kenteken of VIN herkend</strong><div class="hint">Tik hieronder op “Aanwijzen in foto”, typ het zelf in, of scan de VIN-barcode.</div></>}
+              {ocr === 'niets' && formulier && <><strong>Dit lijkt een formulier</strong><div class="hint">Daar kunnen meerdere kentekens op staan. Tik op “Aanwijzen in foto” en dan op het juiste kenteken, of typ het zelf in.</div></>}
+              {ocr === 'niets' && !formulier && <><strong>Geen kenteken of VIN herkend</strong><div class="hint">Tik hieronder op “Aanwijzen in foto”, typ het zelf in, of scan de VIN-barcode.</div></>}
               {ocr === 'fout' && <span class="hint fout">De foto kon niet worden verwerkt. Probeer het opnieuw.</span>}
             </div>
           </div>

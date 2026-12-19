@@ -4,3 +4,6 @@ dev-dist
 public/tesseract
 .DS_Store
 *.log
+
+# Echte tellingen (foto's met kentekens, VIN's en klantgegevens): nooit naar GitHub
+tests/autotelling-*/

@@ -1,5 +1,5 @@
 import type { Worker } from 'tesseract.js';
-import { parseOcrTekst, zoekKenteken, type OcrResultaat } from './ocrParse';
+import { parseOcrTekst, zoekKenteken, zoekVin, type OcrResultaat } from './ocrParse';
 import { zoekGeleplaten, otsuDrempel } from './plaatDetectie';
 
 let workerPromise: Promise<Worker> | null = null;
@@ -28,16 +28,26 @@ export function startOcr(): Promise<Worker> {
   return workerPromise;
 }
 
+interface Regel { tekst: string; x0: number; y0: number; x1: number; y1: number }
+
 /** Eén herkenning tegelijk, zodat parameters van twee foto's niet door elkaar lopen. */
-function herken(beeld: HTMLCanvasElement, psm: string): Promise<string> {
+function herkenVol(beeld: HTMLCanvasElement, psm: string, regels = false): Promise<{ tekst: string; regels: Regel[] }> {
   const taak = rij.then(async () => {
     const w = await startOcr();
     await w.setParameters({ tessedit_pageseg_mode: psm as never });
-    const { data } = await w.recognize(beeld);
-    return data.text;
+    const { data } = await w.recognize(beeld, {}, { text: true, blocks: regels });
+    const r: Regel[] = [];
+    for (const b of data.blocks ?? []) for (const p of b.paragraphs) for (const l of p.lines) {
+      r.push({ tekst: l.text, x0: l.bbox.x0, y0: l.bbox.y0, x1: l.bbox.x1, y1: l.bbox.y1 });
+    }
+    return { tekst: data.text, regels: r };
   });
   rij = taak.catch(() => {});
   return taak;
+}
+
+async function herken(beeld: HTMLCanvasElement, psm: string): Promise<string> {
+  return (await herkenVol(beeld, psm)).tekst;
 }
 
 function canvas(w: number, h: number) {
@@ -63,7 +73,10 @@ function voorbewerk(bron: HTMLCanvasElement, max = 1400): HTMLCanvasElement {
     if (g > maxV) maxV = g;
   }
   const bereik = Math.max(1, maxV - min);
-  for (let i = 0; i < d.length; i += 4) d[i] = d[i + 1] = d[i + 2] = ((d[i] - min) * 255) / bereik;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = ((d[i] - min) * 255) / bereik;
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
   ctx.putImageData(img, 0, 0);
   return c;
 }
@@ -165,7 +178,9 @@ function varianten(c: HTMLCanvasElement, omgekeerd = false, randWeg = false): HT
   for (let i = 0, j = 0; j < n; i += 4, j++) {
     const g = grijsWaarde(d, i);
     grijs[j] = g;
-    blauw[j] = d[i + 2] > d[i] + 40 && d[i + 2] > d[i + 1] + 20 ? 1 : 0;
+    // Alleen echt verzadigd blauw (de NL-strook, ±0,51,153). Letters die de lucht weerspiegelen
+    // zijn ook blauwig (±55,85,140), maar veel minder verzadigd, en mogen niet wegvallen.
+    blauw[j] = d[i + 2] > 90 && (d[i + 2] - d[i]) / d[i + 2] > 0.7 && d[i + 2] > d[i + 1] + 50 ? 1 : 0;
     if (!blauw[j]) { voorOtsu.push(g); if (g < min) min = g; if (g > max) max = g; }
   }
   const drempel = voorOtsu.length ? otsuDrempel(voorOtsu) : 128;
@@ -184,33 +199,76 @@ function varianten(c: HTMLCanvasElement, omgekeerd = false, randWeg = false): HT
   };
   const zw = new Uint8Array(n);
   for (let j = 0; j < n; j++) zw[j] = !blauw[j] && grijs[j] <= drempel ? 1 : 0;
-  // Bij een plaat: donkere vlakken die de rand raken (achtergrond, bumper, plaatrand) wit maken.
-  // Letters op de plaat raken de rand nooit.
   const lijst: HTMLCanvasElement[] = [];
   if (randWeg) {
-    wisRandVlakken(zw, c.width, c.height);
-    // Schuin gefotografeerd? Eerst een rechtgezette versie proberen.
-    const k = schatHelling(zw, c.width, c.height);
-    if (k) {
-      const r = rechtZetten(zw, c.width, c.height, k);
-      const rc = canvas(r.W, c.height);
-      const rctx = rc.getContext('2d')!;
-      const ri = rctx.createImageData(r.W, c.height);
-      for (let j = 0; j < r.zw.length; j++) {
-        const v = r.zw[j] ? 0 : 255;
-        ri.data[j * 4] = ri.data[j * 4 + 1] = ri.data[j * 4 + 2] = v;
-        ri.data[j * 4 + 3] = 255;
-      }
-      rctx.putImageData(ri, 0, 0);
-      lijst.push(metRand(rc));
+    // Plaat: eerst splitsen op "geelheid" in plaats van helderheid. Alles wat niet geel is
+    // (letters, ook waar ze glimmen) wordt zwart. Op helderheid worden reliëfletters
+    // met lichtval anders holle omtrekken, zeker voor een donkere auto.
+    const geel = new Float32Array(n);
+    for (let i = 0, j = 0; j < n; i += 4, j++) geel[j] = Math.min(d[i], d[i + 1]) - d[i + 2];
+    const geelDrempel = otsuDrempel(Array.from(geel, (g) => Math.max(0, Math.min(255, g))));
+    const zwGeel = new Uint8Array(n);
+    for (let j = 0; j < n; j++) zwGeel[j] = !blauw[j] && geel[j] <= Math.max(25, geelDrempel * 0.6) ? 1 : 0;
+    // Alleen binnen het gele vlak kijken: letters zitten soms tegen de donkere plaatrand aan
+    // en zouden daarmee één groot vlak vormen dat als "geen letter" wordt weggegooid.
+    const isGeelPx = (j: number) => geel[j] > Math.max(25, geelDrempel * 0.6);
+    const W = c.width, H = c.height;
+    let boven = -1, onder = -1;
+    for (let y = 0; y < H; y++) {
+      let t = 0;
+      for (let x = 0; x < W; x++) if (isGeelPx(y * W + x)) t++;
+      if (t > W * 0.3) { if (boven < 0) boven = y; onder = y; }
     }
+    if (boven >= 0 && onder - boven > H * 0.3) {
+      let links = -1, rechts = -1;
+      for (let x = 0; x < W; x++) {
+        let t = 0;
+        for (let y = boven; y <= onder; y++) if (isGeelPx(y * W + x)) t++;
+        if (t > (onder - boven + 1) * 0.2) { if (links < 0) links = x; rechts = x; }
+      }
+      for (const m of [zwGeel, zw]) {
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          if (y < boven || y > onder || x < links || x > rechts) m[y * W + x] = 0;
+        }
+      }
+    }
+    lijst.push(...plaatMasker(zwGeel, c.width, c.height));
+    lijst.push(...plaatMasker(zw, c.width, c.height));
+  } else {
+    lijst.push(maak((j) => (zw[j] ? 0 : 255)));
   }
-  lijst.push(
-    maak((j) => (zw[j] ? 0 : 255)),
-    maak((j) => ((grijs[j] - min) * 255) / bereik),
-  );
+  lijst.push(maak((j) => ((grijs[j] - min) * 255) / bereik));
   if (omgekeerd) lijst.push(maak((j) => (grijs[j] <= drempel ? 255 : 0)));
   return lijst;
+}
+
+function maskerNaarCanvas(zw: Uint8Array, W: number, H: number): HTMLCanvasElement {
+  const c = canvas(W, H);
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(W, H);
+  for (let j = 0; j < zw.length; j++) {
+    const v = zw[j] ? 0 : 255;
+    img.data[j * 4] = img.data[j * 4 + 1] = img.data[j * 4 + 2] = v;
+    img.data[j * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return metRand(c);
+}
+
+/**
+ * Masker van een plaat opschonen: vlakken die geen letter kunnen zijn weg (achtergrond,
+ * plaatrand), en bij schuin gefotografeerde letters eerst een rechtgezette versie.
+ */
+function plaatMasker(zw: Uint8Array, W: number, H: number): HTMLCanvasElement[] {
+  wisRandVlakken(zw, W, H);
+  const uit: HTMLCanvasElement[] = [];
+  const k = schatHelling(zw, W, H);
+  if (k) {
+    const r = rechtZetten(zw, W, H, k);
+    uit.push(maskerNaarCanvas(r.zw, r.W, H));
+  }
+  uit.push(maskerNaarCanvas(zw, W, H));
+  return uit;
 }
 
 /**
@@ -241,21 +299,155 @@ function plaatUitsneden(bron: HTMLCanvasElement): HTMLCanvasElement[] {
   });
 }
 
-/** Leest het kenteken van de gele plaat(en). Probeert per kandidaat een paar varianten. */
+/**
+ * Leest het kenteken van de gele plaat(en). Per kandidaat een paar zwart-witversies; zodra twee
+ * versies hetzelfde kenteken geven is dat het antwoord, anders het vaakst gelezen kenteken.
+ */
 async function leesPlaat(bron: HTMLCanvasElement): Promise<{ kenteken: string | null; ruw: string }> {
   const ruw: string[] = [];
   for (const uitsnede of plaatUitsneden(bron)) {
+    const stemmen = new Map<string, number>();
     for (const v of varianten(uitsnede, false, true)) {
       const tekst = await herken(v, '7'); // PSM 7: één tekstregel
       ruw.push(tekst.trim());
       const k = zoekKenteken(tekst);
-      if (k) return { kenteken: k, ruw: ruw.join(' | ') };
+      if (!k) continue;
+      const n = (stemmen.get(k) ?? 0) + 1;
+      stemmen.set(k, n);
+      if (n >= 2) return { kenteken: k, ruw: ruw.join(' | ') };
+    }
+    if (stemmen.size) {
+      const [k] = [...stemmen.entries()].sort((a, b) => b[1] - a[1])[0];
+      return { kenteken: k, ruw: ruw.join(' | ') };
     }
   }
   return { kenteken: null, ruw: ruw.join(' | ') };
 }
 
-export interface LeesResultaat extends OcrResultaat { ruw: string }
+export interface LeesResultaat extends OcrResultaat {
+  ruw: string;
+  /** De foto lijkt een formulier (veel lange woorden, geen gele plaat): niets automatisch invullen. */
+  formulier?: boolean;
+}
+
+/** Een formulier of contract heeft veel lange woorden; een plaat- of VIN-foto hooguit een paar. */
+export function lijktFormulier(tekst: string): boolean {
+  // Hele woorden van alleen letters (een VIN of rommel met cijfers erin telt niet).
+  const woorden = tekst.toUpperCase().split(/[^A-Z0-9]+/).filter((w) => w.length >= 6 && /^[A-Z]+$/.test(w));
+  return woorden.length >= 5;
+}
+
+/** Lijkt deze regel op (een stuk van) een VIN? Een lang woord met letters én cijfers. */
+function lijktVinRegel(t: string): boolean {
+  const w = t.toUpperCase().replace(/[^A-Z0-9 ]/g, ' ').split(/\s+/);
+  return w.some((x) => x.length >= 7 && /[0-9]/.test(x) && /[A-Z]/.test(x)) || t.replace(/[^A-Z0-9]/gi, '').length >= 14;
+}
+
+/**
+ * Snijdt regels die op een VIN lijken uit de scherpe foto (ruim, de VIN staat soms in twee stukken
+ * op de regel) en leest ze opnieuw als één regel, in een paar varianten (ook licht op donker).
+ */
+async function zoomOpVinRegels(bron: HTMLCanvasElement, schaal: number, regels: Regel[]): Promise<{ vin: string | null; vinControlecijferOk: boolean | null; ruw: string }> {
+  const ruw: string[] = [];
+  let reserve: { vin: string; ok: boolean } | null = null;
+  const stemmen = new Map<string, number>();
+  const lengte = (t: string) => t.replace(/[^A-Z0-9]/gi, '').length;
+  // Langste regels eerst (meeste kans op de hele VIN); hooguit 4, om het snel te houden.
+  const kandidaten = regels.filter((l) => lijktVinRegel(l.tekst)).sort((a, b) => lengte(b.tekst) - lengte(a.tekst)).slice(0, 4);
+  for (const l of kandidaten) {
+    const h = (l.y1 - l.y0) / schaal;
+    const cy = (l.y0 + l.y1) / 2 / schaal;
+    // Horizontaal ruim: links en rechts 1,5× de regelhoogte erbij, en wat meer als de regel kort is.
+    // De regel kan een stuk van de VIN zijn (andere stuk op een eigen regel): ruim nemen.
+    const breedte = Math.max((l.x1 - l.x0) / schaal + h * 6, h * 22);
+    const cx = (l.x0 + l.x1) / 2 / schaal;
+    const x = Math.max(0, cx - breedte / 2), y = Math.max(0, cy - h * 0.9);
+    const w = Math.min(bron.width - x, breedte), hh = Math.min(bron.height - y, h * 1.8);
+    if (w < 10 || hh < 5) continue;
+    const s = Math.min(4, 70 / hh);
+    const uit = canvas(Math.round(w * s), Math.round(hh * s));
+    const ctx = uit.getContext('2d')!;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bron, x, y, w, hh, 0, 0, uit.width, uit.height);
+    for (const v of varianten(uit, true)) {
+      const tekst = await herken(v, '7');
+      ruw.push(tekst.trim());
+      const r = zoekVin(tekst);
+      if (r?.controlecijferOk) {
+        // Stemmen: sommige verwarringen (TACA ↔ 74C4) houden het controlecijfer kloppend, dus
+        // niet de eerste kloppende lezing nemen maar de vaakst gelezen.
+        const n = (stemmen.get(r.vin) ?? 0) + 1;
+        stemmen.set(r.vin, n);
+        if (n >= 3) return { vin: r.vin, vinControlecijferOk: true, ruw: ruw.join(' | ') };
+      } else if (r && !reserve) reserve = { vin: r.vin, ok: false };
+    }
+  }
+  if (stemmen.size) {
+    const [vin] = [...stemmen.entries()].sort((a, b) => b[1] - a[1])[0];
+    return { vin, vinControlecijferOk: true, ruw: ruw.join(' | ') };
+  }
+  return { vin: reserve?.vin ?? null, vinControlecijferOk: reserve ? false : null, ruw: ruw.join(' | ') };
+}
+
+/**
+ * Zoekt horizontale tekstbanden zonder OCR: rijen met veel scherpe verticale randen dicht bij
+ * elkaar (letters), terwijl reflecties, glas en handen glad zijn. Geeft maximaal `max` banden
+ * als Regel in coördinaten van `bron`.
+ */
+function zoekTekstbanden(bron: HTMLCanvasElement, max = 2): Regel[] {
+  const B = 800;
+  const s = Math.min(1, B / bron.width);
+  const W = Math.round(bron.width * s), H = Math.round(bron.height * s);
+  const c = canvas(W, H);
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(bron, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const g = new Float32Array(W * H);
+  for (let i = 0, j = 0; j < W * H; i += 4, j++) g[j] = grijsWaarde(d, i);
+  // Randkaart: sterke horizontale helderheidssprong.
+  const rand = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 1; x < W - 1; x++) {
+    const j = y * W + x;
+    if (Math.abs(g[j + 1] - g[j - 1]) > 60) rand[j] = 1;
+  }
+  // Per rij: langste stuk met veel randen dicht bij elkaar (randen binnen 12 px van elkaar).
+  const rijScore = new Float32Array(H), rijX0 = new Int32Array(H), rijX1 = new Int32Array(H);
+  for (let y = 0; y < H; y++) {
+    let beste = 0, start = -1, laatste = -100, n = 0, bx0 = 0, bx1 = 0;
+    for (let x = 0; x < W; x++) {
+      if (!rand[y * W + x]) continue;
+      if (x - laatste > 12) { start = x; n = 0; }
+      n++;
+      laatste = x;
+      if (n > beste && x - start > 40) { beste = n; bx0 = start; bx1 = x; }
+    }
+    rijScore[y] = beste; rijX0[y] = bx0; rijX1[y] = bx1;
+  }
+  // Gladstrijken over ~8 rijen, dan pieken zoeken.
+  const glad = new Float32Array(H);
+  for (let y = 0; y < H; y++) {
+    let t = 0, k = 0;
+    for (let dy = -4; dy <= 4; dy++) if (y + dy >= 0 && y + dy < H) { t += rijScore[y + dy]; k++; }
+    glad[y] = t / k;
+  }
+  const uit: Regel[] = [];
+  const bezet = new Uint8Array(H);
+  for (let p = 0; p < max; p++) {
+    let py = -1, pv = 0;
+    for (let y = 0; y < H; y++) if (!bezet[y] && glad[y] > pv) { pv = glad[y]; py = y; }
+    if (py < 0 || pv < 8) break;
+    // Band: rijen rond de piek boven 40% van de piekwaarde.
+    let y0 = py, y1 = py;
+    while (y0 > 0 && glad[y0 - 1] > pv * 0.4) y0--;
+    while (y1 < H - 1 && glad[y1 + 1] > pv * 0.4) y1++;
+    let x0 = W, x1 = 0;
+    for (let y = y0; y <= y1; y++) if (rijScore[y] > pv * 0.4) { x0 = Math.min(x0, rijX0[y]); x1 = Math.max(x1, rijX1[y]); }
+    for (let y = Math.max(0, y0 - 10); y <= Math.min(H - 1, y1 + 10); y++) bezet[y] = 1;
+    if (x1 <= x0) continue;
+    uit.push({ tekst: '', x0: x0 / s, y0: y0 / s, x1: x1 / s, y1: y1 / s });
+  }
+  return uit;
+}
 
 /**
  * Leest kenteken en VIN uit een foto. `bron` is de foto op hoge resolutie (±2800 px):
@@ -265,11 +457,32 @@ export async function leesTekst(bron: HTMLCanvasElement): Promise<LeesResultaat>
   const plaat = await leesPlaat(bron);
   const grijs = voorbewerk(bron, 2000);
   // PSM 3 (automatische opmaak) leest stickers en deurstijlen het best; PSM 11 (losse tekst) als tweede poging.
-  let volTekst = await herken(grijs, '3');
+  const vol = await herkenVol(grijs, '3', true);
+  let volTekst = vol.tekst;
+  const regels = [...vol.regels];
   let r = parseOcrTekst(volTekst);
   if (!r.vin && !(plaat.kenteken ?? r.kenteken)) {
-    volTekst += '\n---\n' + (await herken(grijs, '11'));
+    // Bij licht-op-donker achter glas vindt PSM 3 vaak niets; PSM 11 (losse tekst) wel stukjes.
+    const vol11 = await herkenVol(grijs, '11', true);
+    volTekst += '\n---\n' + vol11.tekst;
+    regels.push(...vol11.regels);
     r = parseOcrTekst(volTekst);
+  }
+  const formulier = !plaat.kenteken && lijktFormulier(volTekst);
+  // Geen (zekere) VIN en geen plaat? Zoom in op regels die op een VIN lijken en lees die opnieuw,
+  // plus de tekstbanden die we zelf vinden (als de OCR de regel helemaal niet zag).
+  if (!plaat.kenteken && !(r.vin && r.vinControlecijferOk) && !formulier) {
+    const sch = grijs.width / bron.width;
+    const banden = zoekTekstbanden(bron).map((b) => ({ tekst: 'BAND0000000000000', x0: b.x0 * sch, y0: b.y0 * sch, x1: b.x1 * sch, y1: b.y1 * sch }));
+    const z = await zoomOpVinRegels(bron, sch, [...regels, ...banden]);
+    if (z.vin && (z.vinControlecijferOk || !r.vin)) r = { ...r, vin: z.vin, vinControlecijferOk: z.vinControlecijferOk };
+    if (z.ruw) volTekst += '\n--- ingezoomd ---\n' + z.ruw;
+  }
+  const ruwTekst = `Plaat: ${plaat.ruw || '(geen gele plaat gevonden)'}\n---\n${volTekst.trim()}`;
+  // Formulier (bijv. contract vervangend vervoer): daar staan vaak meerdere kentekens op, en
+  // de app kan niet weten welke bedoeld is. Liever niets invullen dan het verkeerde.
+  if (formulier) {
+    return { kenteken: null, vin: null, vinControlecijferOk: null, ruw: ruwTekst, formulier: true };
   }
   return { ...r, kenteken: plaat.kenteken ?? r.kenteken, ruw: `Plaat: ${plaat.ruw || '(geen gele plaat gevonden)'}\n---\n${volTekst.trim()}` };
 }
@@ -314,5 +527,5 @@ export async function leesGebied(bron: HTMLCanvasElement, rx: number, ry: number
 
 // ?debug in de adresbalk: hulpfuncties beschikbaar in de console, om herkenning te onderzoeken.
 if (typeof location !== 'undefined' && location.search.includes('debug')) {
-  (window as unknown as Record<string, unknown>).__ocr = { plaatUitsneden, varianten, herken, leesTekst, leesGebied };
+  (window as unknown as Record<string, unknown>).__ocr = { plaatUitsneden, varianten, herken, herkenVol, leesTekst, leesGebied, zoomOpVinRegels, voorbewerk, zoekTekstbanden };
 }

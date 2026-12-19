@@ -69,3 +69,54 @@ describe('geen spook-kenteken uit stukken van langere woorden', () => {
     expect(zoekKenteken('kenteken: 56-HNT-8.')).toBe('56HNT8');
   });
 });
+
+describe('Nederlandse kentekenletters (echte foto\'s Amsterdam)', () => {
+  it('I wordt J: een kenteken heeft nooit een I', () => {
+    expect(zoekKenteken('IXT-60-G')).toBe('JXT60G');
+    expect(zoekKenteken('IFZ-37-J')).toBe('JFZ37J');
+  });
+  it('andere klinkers, C en Q', () => {
+    expect(zoekKenteken('NBK-36-R')).toBe('NBK36R');
+    expect(zoekKenteken('KZJ-9O-D')).toBe('KZJ90D');
+    expect(zoekKenteken('NGG-4O-N')).toBe('NGG40N');
+    expect(zoekKenteken('AAA-12-B')).toBeNull();
+  });
+});
+
+describe('één streepje gemist', () => {
+  it('JVV-71K en NBK36-R', () => {
+    expect(zoekKenteken('JVV-71K')).toBe('JVV71K');
+    expect(zoekKenteken('NBK36-R')).toBe('NBK36R');
+    expect(zoekKenteken('N-944KD')).toBe('N944KD');
+  });
+  it('streepje op een onmogelijke plek telt niet', () => {
+    expect(zoekKenteken('JV-V71K')).toBeNull();
+  });
+});
+
+describe('VIN-herstel op echte leesfouten (telling Amsterdam)', () => {
+  it('bekende beperking: 74C4 gelezen als TACA heeft óók een kloppend controlecijfer', () => {
+    // T↔7 en A↔4 heffen elkaar precies op in de controlecijferberekening, dus dit is niet te zien.
+    expect(parseOcrTekst('LCOCTACAXT4272167 BB')).toMatchObject({ vin: 'LC0CTACAXT4272167', vinControlecijferOk: true });
+  });
+  it('echte VIN met TACA blijft staan', () => {
+    expect(parseOcrTekst('LC0CTACA7T4265659').vin).toBe('LC0CTACA7T4265659');
+  });
+  it('serienummer altijd cijfers, controlecijfer een cijfer', () => {
+    expect(parseOcrTekst('LGXCEACBAV00G5124').vin).toBe('LGXCE4CB4V0065124');
+  });
+  it('modeljaar T gelezen als 1', () => {
+    expect(parseOcrTekst('LGXC74C4810271829').vin).toBe('LGXC74C48T0271829');
+  });
+});
+
+import { lijktFormulier } from '../src/lib/ocr';
+describe('formulier herkennen (echte foto\'s Amsterdam)', () => {
+  it('contract vervangend vervoer is een formulier', () => {
+    expect(lijktFormulier('OVEREENKOMSTVERVA\nGEGEVENSHUURDER\nE\n100004061\n2132MSHOOFDDORP\nGXS-43-H\nENDVERV\nBYDATTO3C\nGEGEVENSVERVANGENDVERVOER\nK IVV-T2K\nTARIEVENVERVANGENDVERVOER')).toBe(true);
+  });
+  it('VIN-foto met rommel is geen formulier', () => {
+    expect(lijktFormulier('O\nLV\nCB7V2042859\n75\nLL\nLGXCAACBTV2042859EY | LOYCRICBIV2042859BEE | LGXCEACB7V2042859B')).toBe(false);
+    expect(lijktFormulier('NJK-57-R\nSLDLOUWMAN\nBYD')).toBe(false);
+  });
+});

@@ -122,3 +122,8 @@ export async function leesVinUitBestand(bestand: Blob, max = 2400): Promise<stri
     bitmap.close();
   }
 }
+
+// ?debug in de adresbalk: barcode-hulpfuncties beschikbaar in de console.
+if (typeof location !== 'undefined' && location.search.includes('debug')) {
+  (window as unknown as Record<string, unknown>).__barcode = { barcodeLezer, leesVinUitBeeld };
+}
