@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { barcodeLezer, leesVinUitBestand, vinUitTeksten } from '../lib/barcode';
+import { barcodeLezer, leesVinUitBestand, uitsnedeMetRand, vinUitTeksten } from '../lib/barcode';
 import { Camera, Sluit } from './iconen';
 
 interface Props {
@@ -53,7 +53,9 @@ export function Scanner({ onVin, onSluit }: Props) {
     (async () => {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          // Zo scherp mogelijk (4K als het kan): de QR-code naast de VIN is klein, en de lezer op
+          // iPhone (ZXing) heeft genoeg pixels per blokje nodig.
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
           audio: false,
         });
         if (gestopt) { stream.getTracks().forEach((t) => t.stop()); return; }
@@ -76,7 +78,7 @@ export function Scanner({ onVin, onSluit }: Props) {
         const lezer = await barcodeLezer();
         if (gestopt) return;
         setMotor(lezer.naam);
-        setStatus('Houd de barcode of QR-code van het chassisnummer in het gele kader (deurstijl of voorruit). Bij een geslaagde scan wordt het beeld als foto bewaard.');
+        setStatus('Houd de QR-code of barcode van het chassisnummer dichtbij in het gele kader (ongeveer 15 cm). Bij een geslaagde scan wordt het beeld als foto bewaard.');
 
         const werk = document.createElement('canvas');
         const ctx = werk.getContext('2d', { willReadFrequently: true })!;
@@ -87,14 +89,25 @@ export function Scanner({ onVin, onSluit }: Props) {
             const W = v.videoWidth, H = v.videoHeight;
             if (W && H) {
               n++;
-              // Meestal de middelste band (waar het kader staat), om de 3 frames het hele beeld.
-              const heel = n % 3 === 0;
-              const sy = heel ? 0 : Math.round(H * 0.25);
-              const sh = heel ? H : Math.round(H * 0.5);
-              werk.width = W;
-              werk.height = sh;
-              ctx.drawImage(v, 0, sy, W, sh, 0, 0, W, sh);
-              const teksten = await lezer.lees(werk);
+              // Afwisselend: het midden (waar het kader staat) op ware grootte met een witte rand
+              // (QR-code), de middelste band (lange barcode), en af en toe het hele beeld.
+              const soort = n % 4;
+              let beeld: HTMLCanvasElement;
+              if (soort === 1 || soort === 3) {
+                werk.width = W;
+                werk.height = H;
+                ctx.drawImage(v, 0, 0);
+                beeld = uitsnedeMetRand(werk, W * 0.2, H * 0.2, W * 0.6, H * 0.6);
+              } else {
+                const heel = soort === 0;
+                const sy = heel ? 0 : Math.round(H * 0.25);
+                const sh = heel ? H : Math.round(H * 0.5);
+                werk.width = W;
+                werk.height = sh;
+                ctx.drawImage(v, 0, sy, W, sh, 0, 0, W, sh);
+                beeld = werk;
+              }
+              const teksten = await lezer.lees(beeld);
               const vin = vinUitTeksten(teksten);
               if (vin) return void klaar(vin);
               if (teksten.length) setLaatste(teksten[0].slice(0, 40));

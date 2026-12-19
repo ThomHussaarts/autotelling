@@ -17,3 +17,10 @@ for (const [src, dst] of files) {
   copyFileSync(src, join(out, dst));
 }
 console.log('tesseract-bestanden gekopieerd naar', out);
+
+// Barcode-/QR-lezer (zxing-cpp als WebAssembly) voor toestellen zonder ingebouwde BarcodeDetector
+// (iPhone). Ook van onze eigen host, zodat hij offline werkt.
+mkdirSync('public/zxing', { recursive: true });
+const zxingWasm = 'node_modules/zxing-wasm/dist/reader/zxing_reader.wasm';
+if (existsSync(zxingWasm)) copyFileSync(zxingWasm, 'public/zxing/zxing_reader.wasm');
+else console.warn('ontbreekt:', zxingWasm);
