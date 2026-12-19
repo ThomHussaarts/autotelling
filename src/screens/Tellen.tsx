@@ -106,9 +106,10 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
     if (!r.kenteken && !r.formulier) {
       setOcr('barcode');
       let barcodeVin = await leesVinUitBeeld(f.groot).catch(() => null);
-      // QR-code naast de VIN achter de voorruit is klein: als de tekst niet zeker is, de originele
-      // foto op volle resolutie proberen.
-      if (!barcodeVin && !r.vinControlecijferOk) barcodeVin = await leesVinUitBestand(bestand, 4032).catch(() => null);
+      // De QR-code naast de VIN achter de voorruit is klein: altijd ook de originele foto op volle
+      // resolutie proberen. Ook als de tekst een kloppend controlecijfer heeft: sommige leesfouten
+      // (TACA ↔ 74C4) houden het controlecijfer kloppend, de QR-code niet.
+      if (!barcodeVin) barcodeVin = await leesVinUitBestand(bestand, 4032).catch(() => null);
       if (barcodeVin) { r.vin = barcodeVin; r.vinControlecijferOk = true; setVinBron('barcode'); }
     }
     if (versie !== fotoVersie.current) return;
@@ -300,10 +301,27 @@ export function Tellen({ inst, tellingen, onOpgeslagen }: Props) {
       {scannen && (
         <Scanner
           onSluit={() => setScannen(false)}
-          onVin={(gevonden) => {
+          onVin={async (gevonden, beeld) => {
             setScannen(false);
             aangeraakt.current.vin = true;
             setVin(gevonden);
+            setVinBron('barcode');
+            // Nog geen foto bij deze auto? Dan het camerabeeld van de scan als foto bewaren.
+            // Een bestaande foto (bijv. van het kenteken) blijft staan.
+            if (beeld && !foto) {
+              const versie = ++fotoVersie.current;
+              try {
+                const f = await verwerkFoto(beeld);
+                if (versie !== fotoVersie.current) return;
+                setFoto(f);
+                setVoorbeeld(URL.createObjectURL(f.thumb));
+                setOcr('gelezen');
+                toon({ tekst: `VIN gescand en foto bewaard: ${gevonden}` });
+                return;
+              } catch (err) {
+                console.error(err);
+              }
+            }
             toon({ tekst: `VIN gescand: ${gevonden}` });
           }}
         />

@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { barcodeLezer, leesVinUitBestand, vinUitTeksten } from '../lib/barcode';
 import { Camera, Sluit } from './iconen';
 
-interface Props { onVin: (vin: string) => void; onSluit: () => void }
+interface Props {
+  /** `beeld`: foto bij de scan (camerabeeld van dat moment, of de gemaakte foto van de barcode). */
+  onVin: (vin: string, beeld?: Blob) => void;
+  onSluit: () => void;
+}
 
 /**
  * Live barcodescanner voor de VIN. Eigen scanlus (geen ZXing-videolus, die stopt stil bij een
@@ -26,11 +30,24 @@ export function Scanner({ onVin, onSluit }: Props) {
     let stream: MediaStream | null = null;
     let timer = 0;
 
-    const klaar = (vin: string) => {
+    /** Het hele camerabeeld van dit moment als JPEG, zodat de auto ook een foto heeft. */
+    const momentopname = (): Promise<Blob | undefined> => {
+      const v = video.current;
+      if (!v?.videoWidth) return Promise.resolve(undefined);
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth;
+      c.height = v.videoHeight;
+      c.getContext('2d')!.drawImage(v, 0, 0);
+      return new Promise((r) => c.toBlob((b) => r(b ?? undefined), 'image/jpeg', 0.9));
+    };
+
+    const klaar = async (vin: string) => {
       if (gestopt) return;
       gestopt = true;
       navigator.vibrate?.(80);
-      onVin(vin);
+      // Beeld pakken vóór de camera stopt (gebeurt bij het sluiten van de scanner).
+      const beeld = await momentopname().catch(() => undefined);
+      onVin(vin, beeld);
     };
 
     (async () => {
@@ -59,7 +76,7 @@ export function Scanner({ onVin, onSluit }: Props) {
         const lezer = await barcodeLezer();
         if (gestopt) return;
         setMotor(lezer.naam);
-        setStatus('Houd de barcode van het chassisnummer in het gele kader (deurstijl of voorruit).');
+        setStatus('Houd de barcode of QR-code van het chassisnummer in het gele kader (deurstijl of voorruit). Bij een geslaagde scan wordt het beeld als foto bewaard.');
 
         const werk = document.createElement('canvas');
         const ctx = werk.getContext('2d', { willReadFrequently: true })!;
@@ -79,7 +96,7 @@ export function Scanner({ onVin, onSluit }: Props) {
               ctx.drawImage(v, 0, sy, W, sh, 0, 0, W, sh);
               const teksten = await lezer.lees(werk);
               const vin = vinUitTeksten(teksten);
-              if (vin) return klaar(vin);
+              if (vin) return void klaar(vin);
               if (teksten.length) setLaatste(teksten[0].slice(0, 40));
             }
           } catch { /* volgend frame */ }
@@ -119,7 +136,7 @@ export function Scanner({ onVin, onSluit }: Props) {
     setStatus('Barcode zoeken in de foto…');
     const vin = await leesVinUitBestand(bestand, 3000).catch(() => null);
     setFotoBezig(false);
-    if (vin) onVin(vin);
+    if (vin) onVin(vin, bestand);
     else setStatus('Geen VIN-barcode gevonden in de foto. Kom dichterbij, houd de barcode recht en zorg dat hij scherp is.');
   };
 
